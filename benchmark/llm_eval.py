@@ -465,102 +465,196 @@ def figures(res, out_dir, gpu):
     lab = {"eager": style.LABELS["eager"], "sdpa": style.LABELS["sdpa"], "flashtile": style.LABELS["flashtile"]}
 
     def kw(impl, i):
-        """SDPA dashed under FlashTile, so both lines show up when they overlap."""
+        """SDPA with hollow markers under FlashTile, so both lines show up when they overlap."""
         if impl == "sdpa":
             return dict(marker=style.MARKERS[i], markersize=11, markerfacecolor="none", markeredgewidth=2,
-                        color=style.COLORS[impl], linewidth=2.5, linestyle="--", zorder=2, label=lab[impl])
+                        color=style.COLORS[impl], linewidth=2, zorder=2, label=lab[impl])
         return dict(marker=style.MARKERS[i], markersize=6, color=style.COLORS[impl], linewidth=2, zorder=3,
                     label=lab[impl])
 
     def sweep(ax, rows, field, ylabel, ttl, logy=True):
         lengths = sorted({r["L"] for r in rows})
+        first = {}  # first failure per implementation
         for i, impl in enumerate(IMPLS):
             pts = [(r["L"], r[field]) for r in rows if r["impl"] == impl and r["status"] == "ok"]
             if pts:
                 ax.plot(*zip(*pts), **kw(impl, i))
-            for r in rows:
-                if r["impl"] == impl and r["status"] != "ok":
-                    ax.axvline(r["L"], color=style.COLORS[impl], linestyle=":", alpha=0.6)
-                    ax.annotate(f"{lab[impl].split(' (')[0]} {r['status'].upper()}", (r["L"], 0.5),
-                                xycoords=("data", "axes fraction"), color=style.COLORS[impl], rotation=90,
-                                fontsize=8, fontweight="bold", ha="right")
-                    break
+            bad = sorted((r["L"], r["status"]) for r in rows
+                         if r["impl"] == impl and r["status"] != "ok")
+            if bad:
+                first.setdefault(bad[0], []).append(impl)
+        for n, ((L, status), impls) in enumerate(sorted(first.items())):
+            ax.axvline(L, color=style.COLORS[impls[0]] if len(impls) == 1 else style.INK_2,
+                       linestyle=":", linewidth=1.5)
+            # stacked so notes at neighbouring lengths don't overlap
+            ax.annotate(f"{', '.join(lab[i].split(' (')[0] for i in impls)}\n"
+                        f"{'out of memory' if status == 'oom' else status}", (L, 0.04 + 0.14 * n),
+                        xycoords=("data", "axes fraction"), xytext=(5, 0),
+                        textcoords="offset points", color=style.INK_2, fontsize=style.NOTE,
+                        ha="left", va="bottom")
         ax.set_xscale("log", base=2)
-        ax.set_xticks(lengths)
-        ax.set_xticklabels([str(L) for L in lengths])
+        ax.set_xticks(lengths, [f"{L // 1024}K" for L in lengths])
+        ax.minorticks_off()
+        ax.set_xlim(lengths[0] / 1.3, lengths[-1] * 1.3)
         if logy:
             ax.set_yscale("log")
-        ax.set_xlabel("Sequence Length (tokens)")
+            style.log_ticks(ax)
+        ax.set_xlabel("Sequence length (tokens)")
         ax.set_ylabel(ylabel)
-        style.title(ax, ttl)
-        style.legend(ax)
+        style.panel_title(ax, ttl)
 
-    head = f"Qwen3.5-4B (FP8 8-bit) with FlashTile  |  {gpu}"
-    fig, axes = plt.subplots(2, 2, figsize=(18, 12))
-    style.style_axes(fig, axes.flat)
-    pre = res.get("prefill", [])
-    if pre:
-        sweep(axes[0][0], pre, "ms", "Whole-model prefill time (ms)", "Prefill Latency")
-        sweep(axes[0][1], pre, "peak_mib", "Peak memory above weights (MB)", "Prefill Memory")
-        sweep(axes[1][0], pre, "attn_ms", "Time inside the 8 attention layers (ms)", "Attention Time")
-    ax = axes[1][1]
-    curves = res.get("training", {}).get("curves", {})
-    for i, impl in enumerate(("sdpa", "flashtile")):
-        if impl not in curves:
-            continue
-        c = curves[impl]
-        ax.plot(range(1, len(c["loss"]) + 1), c["loss"], **kw(impl, i))
-    if "max_abs_loss_diff" in curves:
-        ax.text(0.98, 0.95, f"max |Δloss| = {curves['max_abs_loss_diff']:.1e}", transform=ax.transAxes, ha="right",
-                va="top", color=style.TEXT, fontsize=11, fontweight="bold")
-    ax.xaxis.get_major_locator().set_params(integer=True)
-    ax.set_xlabel("Training step (bf16 model, 8 attention blocks trained)")
-    ax.set_ylabel("Next-token loss")
-    style.title(ax, "Fine-tuning Loss")
-    style.legend(ax)
-    style.suptitle(fig, head)
-    style.save(fig, out_dir / "llm_dashboard.png")
-    plt.close(fig)
+    def gb(rows):
+        return [dict(r, peak_gb=r["peak_mib"] / 1024) if r["status"] == "ok" else r for r in rows]
 
-    sw = res.get("training", {}).get("sweep", [])
-    if sw:
-        fig, axes = plt.subplots(1, 2, figsize=(18, 6.5))
-        style.style_axes(fig, axes)
-        sweep(axes[0], sw, "ms", "fwd+bwd time per step (ms)", "Training Step Time")
-        sweep(axes[1], sw, "peak_mib", "Peak memory above weights (MB)", "Training Step Memory")
-        style.suptitle(fig, f"Qwen3.5-4B (bf16) training step  |  {gpu}")
-        style.save(fig, out_dir / "llm_training.png")
+    def pair(rows, last, panels, headline, notes, path):
+        ok = {(r["impl"], r["L"]): r for r in rows if r["status"] == "ok"}
+        eager = sorted(L for impl, L in ok if impl == "eager")
+        ends = []  # one shared label when SDPA and FlashTile end at the same value
+        for field, _, _, fmt in panels:
+            ft, sd = ok[("flashtile", last)][field], ok[("sdpa", last)][field]
+            if abs(ft / sd - 1) < 0.02:
+                ends.append([(last, ft, f"FlashTile, SDPA  {fmt(ft)}")])
+            else:
+                ends.append([(last, ft, f"FlashTile  {fmt(ft)}"), (last, sd, f"SDPA  {fmt(sd)}")])
+            if eager and eager[-1] == last:
+                y = ok[("eager", last)][field]
+                ends[-1].append((last, y, f"HF eager  {fmt(y)}"))
+        label_w = max(style.text_width(t, style.NOTE) for e in ends for _, _, t in e) + 0.3
+        fig, axes, at = style.canvas(plt, 2, headline, "\n".join(notes), legend=True,
+                                     right_in=label_w, gap_in=label_w + 0.9)
+        for ax, (field, ylabel, ttl, fmt), labels in zip(axes, panels, ends):
+            sweep(ax, rows, field, ylabel, ttl)
+            style.end_labels(ax, labels)
+            if eager and eager[-1] != last:
+                y = ok[("eager", eager[-1])][field]
+                ax.annotate(f"HF eager  {fmt(y)}", (eager[-1], y), xytext=(-12, 0),
+                            textcoords="offset points", ha="right", va="center", color=style.INK,
+                            fontsize=style.NOTE)
+        style.legend_row(fig, at, *axes[0].get_legend_handles_labels())
+        style.save(fig, path)
         plt.close(fig)
 
-    fig, axes = plt.subplots(1, 2, figsize=(18, 6.5))
-    style.style_axes(fig, axes)
-    for ax, key, ttl in ((axes[0], "fp8_forward", "Forward error, FP8 model activations"),
-                         (axes[1], "bf16_train", "Gradient error, bf16 model + real loss gradient")):
-        rows = res["precision"].get(key, [])
-        if not rows:
-            continue
-        layers = [r["layer"] for r in rows]
-        x = range(len(layers))
-        if key == "fp8_forward":
-            for i, impl in enumerate(("sdpa", "flashtile")):
-                ax.bar([j + (i - 0.5) * 0.38 for j in x], [r[impl]["out_max_abs"] for r in rows], width=0.38,
-                       color=style.COLORS[impl], label=lab[impl])
-            ax.set_ylabel("max |output - fp64 oracle|")
-        else:
-            for impl in ("sdpa", "flashtile"):
-                for n, mk in (("dq_rel", "o"), ("dk_rel", "s"), ("dv_rel", "^")):
-                    ax.plot(list(x), [r[impl][n] for r in rows], marker=mk, color=style.COLORS[impl], linewidth=2,
-                            linestyle="-" if impl == "flashtile" else "--", label=f"{lab[impl]} {n[:2]}")
-            ax.set_ylabel("max |grad - fp64 oracle| / max |oracle grad|")
-            ax.set_yscale("log")
-        ax.set_xticks(list(x))
-        ax.set_xticklabels([str(L) for L in layers])
-        ax.set_xlabel("Model layer (full-attention layers only)")
-        style.title(ax, ttl)
-        style.legend(ax, fontsize=8, ncol=2)
-    style.suptitle(fig, f"Qwen3.5-4B real-activation precision (bf16 kernels vs fp64)  |  {gpu}")
-    style.save(fig, out_dir / "llm_precision.png")
-    plt.close(fig)
+    def gb_label(v):
+        return f"{v:.1f} GB" if v < 10 else f"{v:.0f} GB"
+
+    def ms_label(v):
+        return f"{v:.1f} ms" if v < 10 else f"{v:.0f} ms"
+
+    def out_of_memory(rows):
+        first = {}
+        for impl in IMPLS:
+            oom = sorted(r["L"] for r in rows if r["impl"] == impl and r["status"] == "oom")
+            if oom:
+                first.setdefault(oom[0], []).append(lab[impl].split(" (")[0])
+        return "; ".join(f"{' and '.join(names)} from {L // 1024}K"
+                         for L, names in sorted(first.items()))
+
+    pre = gb(res.get("prefill", []))
+    ok = {(r["impl"], r["L"]): r for r in pre if r["status"] == "ok"}
+    both = sorted(L for impl, L in ok if impl == "flashtile" and ("sdpa", L) in ok)
+    if both:
+        last = both[-1]
+        mem = [ok[("flashtile", L)]["peak_mib"] / ok[("sdpa", L)]["peak_mib"] for L in both]
+        whole = [ok[("flashtile", L)]["ms"] / ok[("sdpa", L)]["ms"] for L in both]
+        attn = ok[("flashtile", last)]["attn_ms"] / ok[("sdpa", last)]["attn_ms"]
+        memory = ("matches SDPA's memory" if max(abs(m - 1) for m in mem) < 0.01
+                  else f"uses {min(mem):.2f}-{max(mem):.2f}× SDPA's memory")
+        headline = (f"FlashTile {memory}; its attention takes {attn:.1f}× SDPA's time "
+                    f"at {last // 1024}K")
+        notes = [f"Qwen3.5-4B (FP8 checkpoint), batch 1, {gpu}. Points are medians of "
+                 f"{PREFILL_REPEATS} prefill runs; the single runs were not saved."]
+        eager = sorted(L for impl, L in ok if impl == "eager" and ("flashtile", L) in ok)
+        oom = sorted(r["L"] for r in pre if r["impl"] == "eager" and r["status"] == "oom")
+        line = f"Whole-model prefill: {min(whole):.2f}-{max(whole):.2f}× SDPA's time."
+        if eager:
+            more = ok[("eager", eager[-1])]["peak_mib"] / ok[("flashtile", eager[-1])]["peak_mib"]
+            out = f" and runs out from {oom[0] // 1024}K" if oom else ""
+            line = f"HF eager needs {more:.0f}× more memory at {eager[-1] // 1024}K{out}. " + line
+        notes.append(line)
+        curves = res.get("training", {}).get("curves", {})
+        if "max_abs_loss_diff" in curves:
+            steps = len(curves["flashtile"]["loss"])
+            notes.append(f"Fine-tuning the 8 attention blocks for {steps} steps from the same "
+                         f"weights: largest loss difference {curves['max_abs_loss_diff']:.1e}.")
+        pair(pre, last,
+             (("peak_gb", "Peak memory above the weights (GB)", "Prefill memory above the weights",
+               gb_label),
+              ("attn_ms", "Time inside the 8 attention layers (ms)", "Attention time in prefill",
+               ms_label)),
+             headline, notes, out_dir / "llm_dashboard.png")
+
+    sw = gb(res.get("training", {}).get("sweep", []))
+    ok = {(r["impl"], r["L"]): r for r in sw if r["status"] == "ok"}
+    both = sorted(L for impl, L in ok if impl == "flashtile" and ("sdpa", L) in ok)
+    if both:
+        last = both[-1]
+        ft, sd = ok[("flashtile", last)], ok[("sdpa", last)]
+        mem = ft["peak_mib"] / sd["peak_mib"]
+        memory = "the same memory" if abs(mem - 1) < 0.01 else f"{mem:.2f}× its memory"
+        headline = (f"FlashTile's training step takes {ft['ms'] / sd['ms']:.2f}× SDPA's time at "
+                    f"{last // 1024}K, with {memory}")
+        notes = [f"Qwen3.5-4B (bf16) with its 8 attention blocks trained, batch 1, {gpu}. "
+                 "Each time is the faster of 2 forward + backward steps."]
+        line = []
+        eager = sorted(L for impl, L in ok if impl == "eager" and ("flashtile", L) in ok)
+        if eager:
+            more = ok[("eager", eager[-1])]["peak_mib"] / ok[("flashtile", eager[-1])]["peak_mib"]
+            line.append(f"HF eager needs {more:.1f}× FlashTile's memory at {eager[-1] // 1024}K.")
+        if out_of_memory(sw):
+            line.append(f"Out of memory: {out_of_memory(sw)}.")
+        if line:
+            notes.append(" ".join(line))
+        pair(sw, last,
+             (("ms", "Forward + backward time per step (ms)", "Training step time", ms_label),
+              ("peak_gb", "Peak memory above the weights (GB)", "Training step memory", gb_label)),
+             headline, notes, out_dir / "llm_training.png")
+
+    fwd = res.get("precision", {}).get("fp8_forward", [])
+    grad = res.get("precision", {}).get("bf16_train", [])
+    if fwd and grad:
+        grads = {"dq_rel": "dQ", "dk_rel": "dK", "dv_rel": "dV"}
+        same_fwd = sum(r["flashtile"]["out_max_abs"] <= r["sdpa"]["out_max_abs"] for r in fwd)
+        same = {n: sum(r["flashtile"][n] <= r["sdpa"][n] for r in grad) for n in grads}
+        total = len(fwd) + len(grads) * len(grad)
+        below = same_fwd + sum(same.values())
+        headline = (f"FlashTile's error is at or below SDPA's in {below} of {total} per-layer "
+                    "comparisons")
+        notes = [f"Qwen3.5-4B on {gpu}: real attention inputs captured at {PRECISION_L:,} tokens, "
+                 "each checked against an fp64 oracle.",
+                 "Forward error is the largest |output - oracle|; gradient error is the largest "
+                 "|grad - oracle| over the largest |oracle grad|.",
+                 f"At or below SDPA's: forward in {same_fwd} of {len(fwd)} layers, "
+                 + ", ".join(f"{grads[n]} in {same[n]}" for n in grads) + "."]
+        fig, (ax, ax_g), at = style.canvas(plt, 2, headline, "\n".join(notes), legend=True)
+        for i, impl in enumerate(("sdpa", "flashtile")):
+            ax.bar([j + (i - 0.5) * 0.38 for j in range(len(fwd))],
+                   [r[impl]["out_max_abs"] for r in fwd], width=0.34, color=style.COLORS[impl],
+                   zorder=2, label=lab[impl])
+        ax.set_xticks(range(len(fwd)), [str(r["layer"]) for r in fwd])
+        ax.grid(False, axis="x")
+        ax.set_xlabel("Model layer (the full-attention layers)")
+        ax.set_ylabel("Largest |output - fp64 oracle|", labelpad=10)
+        style.panel_title(ax, "Forward error, FP8 model")
+        top = 0
+        for i, (n, name) in enumerate(grads.items()):
+            ratio = [r["flashtile"][n] / r["sdpa"][n] for r in grad]
+            ax_g.plot([j + (i - 1) * 0.22 for j in range(len(grad))], ratio, linestyle="none",
+                      marker=style.MARKERS[i], markersize=8, color=style.COLORS["flashtile"],
+                      markeredgecolor=style.SURFACE, markeredgewidth=1.2, zorder=3, label=name)
+            top = max(top, *ratio)
+        ax_g.axhline(1, color=style.INK_2, linewidth=1, linestyle=(0, (4, 3)), zorder=2)
+        ax_g.set_xticks(range(len(grad)), [str(r["layer"]) for r in grad])
+        ax_g.set_ylim(0, top * 1.12)
+        ax_g.set_xlabel("Model layer (the full-attention layers)")
+        ax_g.set_ylabel("FlashTile's error / SDPA's\n(below 1: FlashTile closer)", labelpad=10)
+        style.panel_title(ax_g, "Gradient error vs SDPA's, bf16 model")
+        handles, labels = ax.get_legend_handles_labels()
+        more, names = ax_g.get_legend_handles_labels()
+        parity = plt.Line2D([], [], color=style.INK_2, linewidth=1, linestyle=(0, (4, 3)))
+        style.legend_row(fig, at, handles + more + [parity],
+                         labels + [f"{n} gradient" for n in names] + ["Same error as SDPA"])
+        style.save(fig, out_dir / "llm_precision.png")
+        plt.close(fig)
 
 
 

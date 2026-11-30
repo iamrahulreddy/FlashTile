@@ -32,7 +32,7 @@ image = modal.Image.debian_slim(python_version="3.12").pip_install(
     "pytest==8.4.2",
     "numpy",
     "matplotlib==3.10.6",
-)
+).apt_install("fonts-inter")  # font for the figures
 image = (
     image.add_local_dir(ROOT / "flashtile", f"{REMOTE}/flashtile", ignore=["__pycache__"])
     .add_local_dir(ROOT / "tests", f"{REMOTE}/tests", ignore=["__pycache__"])

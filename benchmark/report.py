@@ -1,4 +1,4 @@
-"""Turns bench_results.json into the v1-style dashboards, logs and REPORT.md / SUMMARY.md.
+"""Turns bench_results.json into the figures, the v1-style logs and REPORT.md / SUMMARY.md.
 
     python benchmark/report.py results/<run>
 """
@@ -8,13 +8,15 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import style  # noqa: E402
 
 BACKEND_ORDER = ["flashtile-triton", "flashtile-atomic", "sdpa-flash", "sdpa-cudnn", "sdpa-efficient", "naive"]
-GPU_COLORS = ["#9B59B6", "#3498DB", "#2ECC71", "#F39C12", "#1ABC9C", "#E74C3C"]
+SDPA_NAMES = {"sdpa-flash": "FA2", "sdpa-cudnn": "cuDNN", "sdpa-efficient": "mem-efficient"}
+NAMES = {"flashtile-triton": "FlashTile", "flashtile-atomic": "FlashTile atomic-dQ",
+         "naive": "naive"} | SDPA_NAMES
 
 
 def _groups(rows):
@@ -26,12 +28,6 @@ def _groups(rows):
 
 def _slug(mode):
     return mode.replace("+", "_")
-
-
-def _series(grp, backend, field):
-    """(lengths, values) for ok rows of one backend."""
-    pts = sorted((r["L"], r[field]) for r in grp if r["backend"] == backend and r["status"] == "ok")
-    return [p[0] for p in pts], [p[1] for p in pts]
 
 
 def _ratio_series(grp, backend, field, base="naive", invert=False):
@@ -46,92 +42,184 @@ def _ratio_series(grp, backend, field, base="naive", invert=False):
     return xs, ys
 
 
-def _len_axis(ax, lengths):
+def _tflops_band(r):
+    return r["tflops"] * r["median_ms"] / r["p90_ms"], r["tflops"] * r["median_ms"] / r["p10_ms"]
+
+
+def _ms_band(r):
+    return r["p10_ms"], r["p90_ms"]
+
+
+def _mb(v):
+    return f"{v / 1024:.0f} GB" if v >= 10240 else f"{v:,.0f} MB"
+
+
+def _ms(v):
+    return f"{v:.0f} ms" if v >= 100 else f"{v:.1f} ms" if v >= 10 else f"{v:.2f} ms"
+
+
+def _end_texts(ok, shown, field, label):
+    last = {b: max(L for k, L in ok if k == b) for b in shown}
+    return [f"{NAMES[b]}  {label(ok[(b, last[b])][field])}" for b in shown]
+
+
+def _lines(ax, ok, shown, lengths, field, label, band=None, log=False):
+    items, top = [], 0
+    for b in shown:
+        # a log axis can't show 0; the memory subtitle lists any left out
+        pts = [ok[(b, L)] for L in lengths if (b, L) in ok and (not log or ok[(b, L)][field] > 0)]
+        xs, ys = [r["L"] for r in pts], [r[field] for r in pts]
+        if band:
+            low, high = zip(*(band(r) for r in pts))
+            ax.fill_between(xs, low, high, color=style.COLORS[b], alpha=0.13, linewidth=0)
+            top = max(top, *high)
+        # FlashTile drawn on top where lines overlap
+        ax.plot(xs, ys, color=style.COLORS[b], linewidth=2,
+                marker=style.MARKERS[BACKEND_ORDER.index(b)], markersize=6,
+                markeredgecolor=style.SURFACE, markeredgewidth=1.3,
+                zorder=4 if b == "flashtile-triton" else 3)
+        items.append((xs[-1], ys[-1], f"{NAMES[b]}  {label(ys[-1])}"))
+        top = max(top, *ys)
+    if log:
+        ax.set_yscale("log")
+        style.log_ticks(ax)
+    else:
+        ax.set_ylim(0, top * 1.08)
     ax.set_xscale("log", base=2)
-    ax.set_xticks(lengths)
-    ax.set_xticklabels([str(L) for L in lengths])
-    ax.set_xlabel("Sequence Length")
-
-
-def _mark_failures(ax, grp, backend, color):
-    for r in grp:
-        if r["backend"] == backend and r["status"] not in ("ok",):
-            ax.annotate(f"{r['status'].upper()}", (r["L"], ax.get_ylim()[0]), color=color, fontsize=8,
-                        rotation=90, va="bottom", ha="center", fontweight="bold")
+    ax.set_xticks(lengths, [_length_label(L) for L in lengths])
+    ax.minorticks_off()
+    ax.set_xlim(lengths[0] / 1.25, lengths[-1] * 1.25)
+    ax.set_xlabel("Sequence length (tokens)", labelpad=8)
+    style.end_labels(ax, [t for t in items if t[0] == lengths[-1]])
+    for x, y, text in items:
+        if x != lengths[-1]:
+            ax.annotate(text, (x, y), xytext=(10, 0), textcoords="offset points", va="center",
+                        color=style.INK, fontsize=style.NOTE)
 
 
 def config_figures(grp, out_dir: pathlib.Path, gpu: str):
     plt = style.plt()
     wl, causal, mode = grp[0]["workload"], grp[0]["causal"], grp[0]["mode"]
     lengths = sorted({r["L"] for r in grp})
-    head = f"{gpu}  |  {wl}  |  {'causal' if causal else 'non-causal'}  |  {mode}  |  bf16"
-
-    # 1. dashboard, v1 panel order
-    fig, axes = plt.subplots(2, 2, figsize=(18, 12))
-    style.style_axes(fig, axes.flat)
-    (ax_mem, ax_time), (ax_speed, ax_red) = axes
+    longest = lengths[-1]
+    at = _length_label(longest)
+    ok = {(r["backend"], r["L"]): r for r in grp if r["status"] == "ok"}
+    shown = [b for b in BACKEND_ORDER if any(k == b for k, _ in ok)]
+    r0 = grp[0]
+    passes = {"fwd": "forward", "fwd+bwd": "forward + backward"}.get(mode, mode)
+    setup = (f"{gpu}, {wl} (Hq={r0['Hq']}, Hkv={r0['Hkv']}, d={r0['d']}), "
+             f"{'causal' if causal else 'non-causal'}, {passes}, bf16.")
+    timing = ("Lines are medians with p10-p90 bands. FA2, cuDNN and mem-efficient are PyTorch SDPA "
+              "backends; naive is its math backend.")
+    fixed = "Batch x length is fixed at 16,384 tokens, so memory changes little with length"
+    failures = {}
     for b in BACKEND_ORDER:
-        c, lab = style.COLORS[b], style.LABELS[b]
-        xs, ys = _series(grp, b, "peak_mib")
-        if xs:
-            ax_mem.plot(xs, ys, marker="o", color=c, linewidth=2, label=lab)
-        xs, ys = _series(grp, b, "median_ms")
-        if xs:
-            ax_time.plot(xs, ys, marker="s", color=c, linewidth=2, label=lab)
-        if b != "naive":
-            xs, ys = _ratio_series(grp, b, "median_ms")
-            if xs:
-                ax_speed.plot(xs, ys, marker="^", color=c, linewidth=2, label=lab)
-            xs, ys = _ratio_series(grp, b, "peak_mib")
-            if xs:
-                ax_red.plot(xs, ys, marker="d", color=c, linewidth=2, label=lab)
-    style.title(ax_mem, "Memory Scaling")
-    ax_mem.set_ylabel("Peak memory above inputs (MB)")
-    ax_mem.set_yscale("log")
-    style.title(ax_time, "Execution Time")
-    ax_time.set_ylabel("Time per call (ms)")
-    ax_time.set_yscale("log")
-    style.title(ax_speed, "Speedup vs Naive")
-    ax_speed.set_ylabel("Speedup (×)")
-    ax_speed.axhline(y=1, color="gray", linestyle="--", alpha=0.5)
-    style.title(ax_red, "Memory Reduction vs Naive")
-    ax_red.set_ylabel("Reduction Ratio (×)")
-    for ax in axes.flat:
-        _len_axis(ax, lengths)
-        style.legend(ax)
-    _mark_failures(ax_time, grp, "naive", style.COLORS["naive"])
-    style.suptitle(fig, head)
+        failed = sorted((r["L"], r["status"]) for r in grp
+                        if r["backend"] == b and r["status"] != "ok")
+        if failed:
+            verb = "runs out of memory" if failed[0][1] == "oom" else f"is {failed[0][1]}"
+            where = f"from {_length_label(failed[0][0])}" if b in shown else "at every length"
+            failures[b] = f"{verb} {where}"
+    naive = [L for L in lengths if ("naive", L) in ok]
+
+    def status(memory):
+        clauses = []
+        for b in BACKEND_ORDER:
+            text = ""
+            if memory and b == "naive" and naive:
+                gb = ok[("naive", naive[-1])]["peak_mib"] / 1024
+                text = f"naive needs {gb:.0f} GB at {_length_label(naive[-1])}"
+            if b in failures:
+                text = f"{text} and {failures[b]}" if text else f"{NAMES[b]} {failures[b]}"
+            if text:
+                clauses.append(text)
+        return clauses
+
+    ours = ok.get(("flashtile-triton", longest))
+    sdpa = [ok[(b, longest)] for b in shown if b.startswith("sdpa") and (b, longest) in ok]
+    best = min(sdpa, key=lambda r: r["median_ms"]) if sdpa else None
+    fallback = f"FlashTile on {gpu.replace('NVIDIA ', '')}: {wl}, {passes}"
+
+    # 1. dashboard
+    headline = fallback
+    if ours and best:
+        speed = best["median_ms"] / ours["median_ms"]
+        headline = (f"At {at} tokens FlashTile runs at {speed:.2f}× the speed of the fastest SDPA "
+                    f"backend ({NAMES[best['backend']]})")
+    notes = [setup, timing, fixed + "".join(f"; {c}" for c in status(True)) + "."]
+    bars = [b for b in shown if b != "naive" and (b, longest) in ok]
+    tflops = _end_texts(ok, shown, "tflops", lambda v: f"{v:.0f}")
+    gap = (max(style.text_width(t, style.NOTE) for t in tflops) + 0.25
+           + max(style.text_width(NAMES[b], style.TICK) for b in bars) + 0.2)
+    fig, (ax, ax_mem), _ = style.canvas(plt, 2, headline, "\n".join(notes), right_in=0.4,
+                                        gap_in=gap, widths=(1.8, 1))
+    _lines(ax, ok, shown, lengths, "tflops", lambda v: f"{v:.0f}", band=_tflops_band)
+    ax.set_ylabel("TFLOP/s", labelpad=10)
+    style.panel_title(ax, "Throughput (higher is better)")
+    mem = [ok[(b, longest)]["peak_mib"] for b in bars]
+    ax_mem.grid(False, axis="y")
+    ax_mem.grid(True, axis="x", color=style.GRID, linewidth=0.8)
+    ax_mem.barh(range(len(bars)), mem, height=0.62, color=[style.COLORS[b] for b in bars], zorder=2)
+    ax_mem.set_yticks(range(len(bars)), [NAMES[b] for b in bars])
+    ax_mem.invert_yaxis()
+    for y, v in enumerate(mem):
+        ax_mem.annotate(f"{v:,.0f} MB", (v, y), xytext=(5, 0), textcoords="offset points",
+                        va="center", color=style.INK, fontsize=style.NOTE)
+    ax_mem.set_xlim(0, max(mem) * 1.4)
+    ax_mem.axvline(0, color=style.AXIS, linewidth=1)
+    ax_mem.set_xlabel("MB above the inputs", labelpad=8)
+    style.panel_title(ax_mem, f"Peak memory at {at}")
     style.save(fig, out_dir / "benchmark_dashboard.png")
     plt.close(fig)
 
     # 2. memory plot
-    fig, ax = plt.subplots(figsize=(12, 8))
-    style.style_axes(fig, [ax])
-    for b in BACKEND_ORDER:
-        xs, ys = _series(grp, b, "peak_mib")
-        if xs:
-            ax.plot(xs, ys, marker="o", color=style.COLORS[b], linewidth=2, markersize=8, label=style.LABELS[b])
-    _mark_failures(ax, grp, "naive", style.COLORS["naive"])
-    ax.set_yscale("log")
-    ax.set_ylabel("Peak memory above inputs (MB)")
-    _len_axis(ax, lengths)
-    ax.set_title(f"Memory Usage vs Sequence Length\n{head}", fontsize=16, fontweight="bold", pad=20, color=style.TEXT)
-    style.legend(ax, loc="upper left")
+    lean = [ok[(b, longest)] for b in shown
+            if b.startswith("sdpa") and (b, longest) in ok and ok[(b, longest)]["peak_mib"] > 0]
+    headline = fallback
+    if ours and lean:
+        least = min(lean, key=lambda r: r["peak_mib"])
+        headline = (f"At {at} tokens FlashTile needs {_mb(ours['peak_mib'])}, "
+                    f"{ours['peak_mib'] / least['peak_mib']:.2f}× the memory of the leanest SDPA "
+                    f"backend ({NAMES[least['backend']]})")
+    clauses = status(True)
+    dropped = [f"{NAMES[b]} at {_length_label(L)}" for (b, L), r in ok.items()
+               if r["peak_mib"] <= 0]
+    if dropped:
+        clauses.append("0 MB readings are left off the log axis: " + ", ".join(dropped))
+    notes = [setup, f"Peak memory above the inputs. {fixed}, except for naive, which stores the "
+                    "L x L scores."]
+    if clauses:
+        notes.append("; ".join(clauses)[0].upper() + "; ".join(clauses)[1:] + ".")
+    texts = _end_texts(ok, shown, "peak_mib", _mb)
+    fig, (ax,), _ = style.canvas(plt, 1, headline, "\n".join(notes),
+                                 right_in=max(style.text_width(t, style.NOTE) for t in texts) + 0.4)
+    _lines(ax, ok, shown, lengths, "peak_mib", _mb, log=True)
+    ax.set_ylabel("MB above the inputs (log scale)", labelpad=10)
+    style.panel_title(ax, "Peak memory over sequence length")
     style.save(fig, out_dir / "benchmark_memory.png")
     plt.close(fig)
 
     # 3. throughput plot
-    fig, ax = plt.subplots(figsize=(12, 8))
-    style.style_axes(fig, [ax])
-    for b in BACKEND_ORDER:
-        xs, ys = _series(grp, b, "tflops")
-        if xs:
-            ax.plot(xs, ys, marker="s", color=style.COLORS[b], linewidth=2, markersize=8, label=style.LABELS[b])
-    ax.set_ylabel("TFLOP/s (higher is better)")
-    ax.set_ylim(bottom=0)
-    _len_axis(ax, lengths)
-    ax.set_title(f"Throughput vs Sequence Length\n{head}", fontsize=16, fontweight="bold", pad=20, color=style.TEXT)
-    style.legend(ax, loc="upper left")
+    headline = fallback
+    if ours and best:
+        headline = (f"At {at} tokens FlashTile takes {_ms(ours['median_ms'])} per call; "
+                    f"the fastest SDPA backend ({NAMES[best['backend']]}) takes "
+                    f"{_ms(best['median_ms'])}")
+    clauses = status(False)
+    notes = [setup, timing]
+    if clauses:
+        notes.append("; ".join(clauses)[0].upper() + "; ".join(clauses)[1:] + ".")
+    ms = _end_texts(ok, shown, "median_ms", _ms)
+    fig, (ax, ax_ms), _ = style.canvas(
+        plt, 2, headline, "\n".join(notes),
+        right_in=max(style.text_width(t, style.NOTE) for t in ms) + 0.4,
+        gap_in=max(style.text_width(t, style.NOTE) for t in tflops) + 1.1)
+    _lines(ax, ok, shown, lengths, "tflops", lambda v: f"{v:.0f}", band=_tflops_band)
+    ax.set_ylabel("TFLOP/s", labelpad=10)
+    style.panel_title(ax, "Throughput (higher is better)")
+    _lines(ax_ms, ok, shown, lengths, "median_ms", _ms, band=_ms_band, log=True)
+    ax_ms.set_ylabel("ms per call (log scale)", labelpad=10)
+    style.panel_title(ax_ms, "Time per call (lower is better)")
     style.save(fig, out_dir / "benchmark_performance.png")
     plt.close(fig)
 
@@ -318,48 +406,80 @@ def summary(run_dir: pathlib.Path):
     cross_gpu_dashboard(per_gpu, run_dir / "cross_gpu_dashboard.png")
 
 
+def _short_gpu(name):
+    return name.replace("NVIDIA ", "").replace(" Blackwell Server Edition", "")
+
+
+def _length_label(L):
+    return f"{L // 1024}K" if L >= 1024 else str(L)
+
+
 def cross_gpu_dashboard(per_gpu: dict, path: pathlib.Path, workload="mha-d128"):
     plt = style.plt()
-    fig, axes = plt.subplots(2, 2, figsize=(18, 12))
-    style.style_axes(fig, axes.flat)
-    lengths = set()
-    for j, mode in enumerate(("fwd", "fwd+bwd")):
-        ax_t, ax_r = axes[0][j], axes[1][j]
-        for i, rows in enumerate(per_gpu.values()):
-            grp = [r for r in rows if r["workload"] == workload and r["causal"] and r["mode"] == mode]
-            if not grp:
-                continue
-            c = GPU_COLORS[i % len(GPU_COLORS)]
-            name = rows[0]["gpu"].replace("NVIDIA ", "")
-            xs, ys = _series(grp, "flashtile-triton", "tflops")
-            lengths.update(xs)
-            ax_t.plot(xs, ys, marker="o", color=c, linewidth=2, label=f"FlashTile, {name}")
-            bx, by = [], []
-            rx, ry = [], []
+    color = style.COLORS["flashtile-triton"]
+    panels, picks = {}, {}
+    for mode, mode_name in (("fwd", "Forward"), ("fwd+bwd", "Forward + backward")):
+        panels[mode_name] = []
+        for rows in per_gpu.values():
+            name = _short_gpu(rows[0]["gpu"])
+            grp = [r for r in rows if r["workload"] == workload and r["causal"]
+                   and r["mode"] == mode and r["status"] == "ok"]
+            pts = []
             for L in sorted({r["L"] for r in grp}):
-                at = [r for r in grp if r["L"] == L and r["status"] == "ok"]
-                best = _best_sdpa(at)
+                at = [r for r in grp if r["L"] == L]
                 ours = next((r for r in at if r["backend"] == "flashtile-triton"), None)
-                if best:
-                    bx.append(L)
-                    by.append(best["tflops"])
-                if best and ours:
-                    rx.append(L)
-                    ry.append(best["median_ms"] / ours["median_ms"])
-            ax_t.plot(bx, by, marker="s", color=c, linewidth=1.5, linestyle="--", alpha=0.7, label=f"best SDPA, {name}")
-            ax_r.plot(rx, ry, marker="^", color=c, linewidth=2, label=name)
-        style.title(ax_t, f"Throughput, {workload} causal, {mode}")
-        ax_t.set_ylabel("TFLOP/s")
-        ax_t.set_ylim(bottom=0)
-        style.title(ax_r, f"FlashTile speed relative to fastest SDPA, {mode}")
-        ax_r.set_ylabel("SDPA time / FlashTile time (×, 1 = parity)")
-        ax_r.axhline(y=1, color="gray", linestyle="--", alpha=0.5)
-        ax_r.set_ylim(bottom=0)
-    for ax in axes.flat:
-        if lengths:
-            _len_axis(ax, sorted(lengths))
-        style.legend(ax, fontsize=9)
-    style.suptitle(fig, "FlashTile across GPUs (bf16, batch x length = 16384 tokens)")
+                best = _best_sdpa(at)
+                if ours and best:
+                    pts.append((L, ours, best))
+                    picks.setdefault((name, mode_name), set()).add(best["backend"])
+            if pts:
+                panels[mode_name].append((name, pts))
+    longest = max(L for lines in panels.values() for _, pts in lines for L, _, _ in pts)
+    ends = [b["median_ms"] / o["median_ms"] for lines in panels.values() for _, pts in lines
+            for L, o, b in pts if L == longest]
+    common = Counter(b for s in picks.values() for b in s).most_common(1)[0][0]
+    others = [f"{' or '.join(SDPA_NAMES.get(b, b) for b in sorted(s))} on {n} {m.lower()}"
+              for (n, m), s in picks.items() if s != {common}]
+    note = f"Fastest SDPA backend: {SDPA_NAMES.get(common, common)}"
+    if others:
+        note += f", except {'; '.join(others)}"
+    headline = (f"At {_length_label(longest)} tokens FlashTile runs at "
+                f"{min(ends):.2f}-{max(ends):.2f}× the speed of the fastest SDPA backend")
+    subtitle = (f"{workload}, causal, bf16, batch x length = 16,384 tokens. {note}.\n"
+                "Lines are medians; bands span p10-p90 of the timing samples; "
+                "the dashed line is parity with the fastest SDPA.")
+    labels = [f"{name}  {b['median_ms'] / o['median_ms']:.2f}×" for lines in panels.values()
+              for name, pts in lines for _, o, b in pts[-1:]]
+    label_w = max(style.text_width(t, style.NOTE) for t in labels) + 0.3
+    fig, axes, _ = style.canvas(plt, len(panels), headline, subtitle, right_in=label_w,
+                                gap_in=label_w + 0.8)
+    top = 0
+    for ax, (mode_name, lines) in zip(axes, panels.items()):
+        for i, (name, pts) in enumerate(lines):
+            xs = [L for L, _, _ in pts]
+            ratio = [b["median_ms"] / o["median_ms"] for _, o, b in pts]
+            # band: SDPA p10 against FlashTile p90, and the reverse
+            high = [b["p90_ms"] / o["p10_ms"] for _, o, b in pts]
+            ax.fill_between(xs, [b["p10_ms"] / o["p90_ms"] for _, o, b in pts], high, color=color,
+                            alpha=0.13, linewidth=0)
+            marker = style.MARKERS[i % len(style.MARKERS)]
+            ax.plot(xs, ratio, color=color, linewidth=2, marker=marker, markersize=6,
+                    markeredgecolor=style.SURFACE, markeredgewidth=1.3, zorder=3)
+            ax.annotate(f"{name}  {ratio[-1]:.2f}×", (xs[-1], ratio[-1]), xytext=(10, 0),
+                        textcoords="offset points", va="center", color=style.INK,
+                        fontsize=style.NOTE, annotation_clip=False)
+            top = max(top, *high)
+        ax.axhline(1, color=style.INK_2, linewidth=1, linestyle=(0, (4, 3)), zorder=2)
+        ticks = sorted({L for _, pts in lines for L, _, _ in pts})
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(ticks, [_length_label(L) for L in ticks])
+        ax.minorticks_off()
+        ax.set_xlim(ticks[0] / 1.25, ticks[-1] * 1.25)
+        ax.set_xlabel("Sequence length (tokens)", labelpad=8)
+        style.panel_title(ax, mode_name)
+    for ax in axes:
+        ax.set_ylim(0, top * 1.07)
+    axes[0].set_ylabel("× the fastest SDPA's speed", labelpad=10)
     style.save(fig, path)
     plt.close(fig)
 

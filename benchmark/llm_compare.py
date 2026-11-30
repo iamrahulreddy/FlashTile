@@ -40,8 +40,8 @@ PATHS = ["sdpa", "fa2", "cudnn", "flashtile"]  # sdpa first: the others are comp
 REGISTERED = {"sdpa": "sdpa_t", "fa2": "fa2_t", "cudnn": "cudnn_t", "flashtile": "ftile_t"}
 LABELS = {"sdpa": "SDPA (default pick)", "fa2": "FA2 (SDPA flash backend)", "cudnn": "cuDNN (SDPA cuDNN backend)",
           "flashtile": "FlashTile"}
-COLORS = {"sdpa": "#BDC3C7", "fa2": style.COLORS["sdpa-flash"], "cudnn": style.COLORS["sdpa-cudnn"],
-          "flashtile": style.COLORS["flashtile"]}
+COLORS = {"sdpa": style.COLORS["sdpa"], "fa2": style.COLORS["sdpa-flash"],
+          "cudnn": style.COLORS["sdpa-cudnn"], "flashtile": style.COLORS["flashtile"]}
 PREFILL_REPEATS = 3
 KEEP_LOGITS = 64  # last positions whose logits get compared between paths
 GEN_TOKENS = 256
@@ -352,38 +352,82 @@ def _generations_md(res, path):
 
 def figure(res, path):
     plt = style.plt()
-    names = list(res["queries"])
-    xlabels = [f"{n}\n{res['queries'][n]['prompt_tokens']} tok" for n in names]
-    fig, axes = plt.subplots(2, 2, figsize=(18, 12))
-    style.style_axes(fig, axes.flat)
-    width = 0.8 / len(PATHS)
+    qs = res["queries"]
+    names = list(qs)
+    layers = len(res["load"]["attention_layers"])
+    paths = PATHS[1:]
+    short = {"fa2": "FA2", "cudnn": "cuDNN"}
 
-    def bars(ax, value, paths=PATHS, log_y=False):
+    # relative to SDPA, so short and long prompts fit one linear axis
+    def attention(q, p):
+        if not _ok(q, "sdpa"):
+            return None
+        return q[p]["prefill"]["attn_ms"] / q["sdpa"]["prefill"]["attn_ms"]
+
+    def logits(q, p):
+        return q[p].get("logits_vs_sdpa", {}).get("max_abs")
+
+    q = qs[max(names, key=lambda n: qs[n]["prompt_tokens"])]
+    if all(_ok(q, p) for p in PATHS):
+        ft = attention(q, "flashtile")
+        parts = []
+        for p in short:
+            o = attention(q, p)
+            word = "faster" if ft < o else "slower"
+            parts.append(f"{max(o, ft) / min(o, ft):.1f}× {word} than {short[p]}'s")
+        headline = (f"On the {q['prompt_tokens']:,}-token prompt FlashTile's attention is "
+                    + " and ".join(parts))
+    else:
+        headline = f"{res['model']}: four attention paths on the same {len(names)} prompts"
+    notes = [f"{res['model']} in bf16 on {res['gpu']}, batch 1, greedy decoding. Only the {layers} "
+             "softmax attention layers change between paths.",
+             "SDPA is PyTorch's own backend pick. Attention bars are medians of "
+             f"{res['prefill_repeats']} runs; the single runs were not saved."]
+    decode = [qs[n][p]["decode_tok_per_s"] for n in names for p in PATHS if _ok(qs[n], p)]
+    line = f"decode runs at {min(decode):.1f}-{max(decode):.1f} tokens/s on every path."
+    long = [n for n in names
+            if qs[n]["prompt_tokens"] >= 1000 and all(_ok(qs[n], p) for p in PATHS)]
+    if long:
+        dev = max(abs(qs[n][p]["prefill"]["ms"] / qs[n]["sdpa"]["prefill"]["ms"] - 1)
+                  for n in long for p in paths)
+        line = (f"Whole-model prefill stays within {dev:.0%} of SDPA's time on the {len(long)} "
+                f"long prompts; {line}")
+    notes.append(line[0].upper() + line[1:])
+    fig, axes, at = style.canvas(plt, 2, headline, "\n".join(notes), legend=True)
+
+    def bars(ax, value):
+        width = 0.78 / len(paths)
+        top = 0
         for i, p in enumerate(paths):
-            ys = [value(res["queries"][n], p) if _ok(res["queries"][n], p) else 0 for n in names]
-            xs = [j + (i - (len(paths) - 1) / 2) * width for j in range(len(names))]
-            ax.bar(xs, ys, width, color=COLORS[p], label=LABELS[p])
-        ax.set_xticks(range(len(names)))
-        ax.set_xticklabels(xlabels)
-        if log_y:
-            ax.set_yscale("log")
+            for j, n in enumerate(names):
+                x = j + (i - (len(paths) - 1) / 2) * width
+                y = value(qs[n], p) if _ok(qs[n], p) else None
+                if y is None:
+                    ax.text(x, 0, "failed", rotation=90, ha="center", va="bottom",
+                            color=style.INK_2, fontsize=style.NOTE * 0.82)
+                    continue
+                ax.bar(x, y, width * 0.84, color=COLORS[p], zorder=2)
+                ax.annotate(f"{y:.1f}" if y else "0", (x, y), xytext=(0, 3),
+                            textcoords="offset points", ha="center", va="bottom",
+                            color=style.INK_2, fontsize=style.NOTE * 0.82)
+                top = max(top, y)
+        ticks = [f"{n.replace('_qa', ' Q&A')}\n{qs[n]['prompt_tokens']:,} tok" for n in names]
+        ax.set_xticks(range(len(names)), ticks)
+        ax.set_ylim(0, top * 1.12)
+        ax.axhline(0, color=style.AXIS, linewidth=1)
 
-    bars(axes[0, 0], lambda q, p: q[p]["prefill"]["ms"], log_y=True)
-    axes[0, 0].set_ylabel("ms (log)")
-    style.title(axes[0, 0], "Prefill, whole model")
-    bars(axes[0, 1], lambda q, p: q[p]["prefill"]["attn_ms"], log_y=True)
-    axes[0, 1].set_ylabel("ms (log)")
-    style.title(axes[0, 1], f"Prefill, time inside the {len(res['load']['attention_layers'])} attention layers")
-    bars(axes[1, 0], lambda q, p: q[p]["decode_tok_per_s"])
-    axes[1, 0].set_ylabel("tokens / s")
-    style.title(axes[1, 0], "Greedy decode speed")
-    bars(axes[1, 1], lambda q, p: q[p].get("logits_vs_sdpa", {}).get("max_abs", 0), paths=PATHS[1:], log_y=True)
-    axes[1, 1].set_ylabel("max |logit difference| (log)")
-    style.title(axes[1, 1], f"Logits vs SDPA, last {res['keep_logits']} positions")
-    for ax in axes.flat:
-        style.legend(ax, fontsize=9)
-    style.suptitle(fig, f"{res['model']} (bf16): SDPA vs FA2 vs cuDNN vs FlashTile  |  {res['gpu']}")
+    bars(axes[0], attention)
+    axes[0].axhline(1, color=style.INK_2, linewidth=1, linestyle=(0, (4, 3)), zorder=2.5)
+    axes[0].set_ylabel("× SDPA's time", labelpad=10)
+    style.panel_title(axes[0], f"Prefill, inside the {layers} attention layers")
+    bars(axes[1], logits)
+    axes[1].set_ylabel("Largest |logit difference|", labelpad=10)
+    style.panel_title(axes[1], f"Logits vs SDPA's, last {res['keep_logits']} positions")
+    handles = [plt.Rectangle((0, 0), 1, 1, color=COLORS[p]) for p in paths]
+    handles.append(plt.Line2D([], [], color=style.INK_2, linewidth=1, linestyle=(0, (4, 3))))
+    style.legend_row(fig, at, handles, [LABELS[p] for p in paths] + ["SDPA's own time"])
     style.save(fig, path)
+    plt.close(fig)
 
 
 if __name__ == "__main__":
