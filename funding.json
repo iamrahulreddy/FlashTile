@@ -1,0 +1,63 @@
+{
+  "version": "v1.1.1",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Muskula Rahul",
+    "email": "iamrahul@tutamail.com",
+    "description": "I'm an independent machine learning researcher in Hyderabad, India. I write GPU code for language models, check it against slower versions that are easier to trust, and publish the code, the test logs and the measurements together. I built FlashTile (attention kernels) and Prolepsis (speculative decoding) and maintain both on my own. I can give FlashTile 20 hours a week, part-time, for these three months.",
+    "webpageUrl": { "url": "https://neuralnets.dev" }
+  },
+  "projects": [
+    {
+      "guid": "flashtile",
+      "name": "FlashTile",
+      "description": "Open language models are easy to download and hard to run fast. Much of their speed comes from GPU kernels, usually written in CUDA C++ that few people can read or change. FlashTile is an MIT-licensed library of these kernels written in Triton, which is Python, so more people can read, check and adapt them.\n\nIt works today. FlashTile has exact attention written three ways (slow reference, readable PyTorch, fast Triton), and all 158 tests pass on each of three GPUs: H200, B200 and RTX PRO 6000. At 16K tokens with head size 128, a training step needs 258 MB of attention memory, about half the 514 MB of PyTorch's FlashAttention-2 path. It already runs inside Qwen3.8-27B through Hugging Face.\n\nMy second project, Prolepsis, has a small model draft tokens for a large one. In one timed run of 50 prompts on an RTX PRO 6000, it took Qwen3-32B from 18.03 to 23.78 tokens a second, 32% faster. Earlier tries on H100, H200 and B200 didn't show that gain, so I'll measure where it helps.\n\nIn three months, this grant turns the two into one library anyone can pip install: three new kernels, three supported models (Qwen3.8-27B, Qwen3.6-27B, Gemma 4 31B), a public profile of Inkling 2 Mini, a tested decoder and a guide for adding models. The first target is measured: on 22K to 34K-token prompts in Qwen3.8-27B, FlashTile spends 9.4 to 12.6 ms per new token in attention, against about 2.2 to 2.4 ms for the best stock options.\n\nThe work goes further than those models. Eight of the nine popular models in ROADMAP.md share a step before attention, so I plan one kernel design for all eight. Every kernel ships with tests, raw logs and a comparison with the best stock option, including where stock wins, as NVIDIA's cuDNN does today on H200 and B200.\n\nI maintain both projects alone. They're early: I don't know of outside users yet, the merge hasn't started, and I don't promise a speedup. The PyPI and Hugging Face releases are how I'll put this in people's hands.",
+      "webpageUrl": { "url": "https://github.com/iamrahulreddy/FlashTile" },
+      "repositoryUrl": { "url": "https://github.com/iamrahulreddy/FlashTile" },
+      "licenses": ["spdx:MIT"],
+      "tags": ["gpu", "machine-learning", "pytorch", "triton", "cuda", "attention", "llm", "inference", "speculative-decoding"]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "contact",
+        "type": "other",
+        "description": "Please email me to arrange payment. I'll share bank details privately."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "part-1-decoder",
+        "status": "active",
+        "name": "Part 1 of 3 (weeks 1-4): a tested speculative decoder in FlashTile",
+        "description": "You get a new FlashTile release on PyPI: my speculative decoder, Prolepsis, merged in; two bugs in how it accepts drafted tokens fixed; its first automated test suite; and FlashTile's attention as an option for the large model. Done when tests that fail on today's code pass, a small FP32 model gives the same greedy output with and without drafting, and a clean machine can pip install it. Logs are public, good or bad. About Rs 10,000 is GPU rent, the rest is my time.",
+        "amount": 50000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": ["contact"]
+      },
+      {
+        "guid": "part-2-qwen",
+        "status": "active",
+        "name": "Part 2 of 3 (weeks 5-8): a profile and two kernels for Qwen3.8-27B and 3.6-27B",
+        "description": "You get a public profile of where Qwen3.8-27B (FP8) spends its time on an H200 with short, 22K and 34K-token prompts, and two Triton kernels: split-KV decoding for long prompts, and one that checks several drafted tokens at once. Both are also tested on Qwen3.6-27B, which has the same text config, and go on the Hugging Face hub. A table with raw logs compares stock, kernels alone, speculation alone and both. A kernel that loses ships off by default. GPU rent: about Rs 16,000.",
+        "amount": 50000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": ["contact"]
+      },
+      {
+        "guid": "part-3-gemma",
+        "status": "active",
+        "name": "Part 3 of 3 (weeks 9-12): Gemma 4 31B, a second GPU and a guide",
+        "description": "You get a third Triton kernel, joining the normalization and rotary steps in Gemma 4 31B (FP8); it and Qwen3.8-27B tested on the H200 and RTX PRO 6000; a public profile of Inkling 2 Mini showing if a kernel would help it; and a template and guide so others can add a model. All in a tagged release, with raw logs and a write-up on the FOSS United forum that includes where FlashTile loses. A kernel that loses ships off by default. GPU rent: about Rs 24,000.",
+        "amount": 50000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": ["contact"]
+      }
+    ]
+  }
+}
